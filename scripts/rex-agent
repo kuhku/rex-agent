@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""rex-agent — Rex のペインで動く Claude Code / Codex を、herdr の agent 系コマンドのように操作する.
+
+  rex-agent start <label> --kind claude|codex [--split right|below|left|above|window] [--anchor BLOCK]
+                  [--cwd DIR] [--env NAME=VALUE]... [--timeout MS]
+  rex-agent prompt <label> <text> [--wait] [--until STATE]... [--timeout MS] [--start-timeout MS]
+  rex-agent wait <label> [--until STATE]... [--timeout MS]
+  rex-agent read <label> [--lines N]
+  rex-agent get <label>
+  rex-agent list
+
+<label> はブロックのラベルか ID（block:…）。ラベルは自分（REX_BLOCK）のセッションの中だけで探す。
+別のセッションのペインは ID で指す（list で引ける）。ID なら rex に -s でも渡し、そのブロックのセッションで探させる。
+
+状態は、プログラムが自分で申告する Rex の program status（OSC 7501）を `rex block call program_status`
+で読む。Claude Code と Codex はどちらも申告する（idle / working / done / blocked。blocked には
+kind = permission / question / auth）。画面からの推測はしない。
+
+- wait の既定は idle / done / blocked のどれかで返る（herdr の agent wait と同じ）。正常に終わると done、
+  中断すると idle、承認画面で blocked になる
+- 前のターンの done は次に送るまで残る。prompt --wait は送る前の申告を控え、それから変わる（working を
+  見る、または updated_at が変わる）まで待ってから待ち終わりを待つ。送った直後に wait だけを張ると、
+  前のターンの done ですぐ返るので、送って待つときは prompt --wait を使う
+- 文章で「承認しますか？」と聞く返事は done になる。質問かどうかは read で本文を読んで決める
+
+出力は状態を 1 行の JSON（label・state・kind・app・updated_at。start は block_id も）。read だけは画面の文字。
+時間切れは timeout: true、待っている間にエージェントが終了・入れ替わったら exited: true（どちらも exit 1）。
+exit: 0 成功 / 1 時間切れ・終了・失敗 / 2 使い方の誤り / 3 ペインが見つからない・ラベルが曖昧（rex と同じ）
+
+環境変数: REX_AGENT_REX（rex コマンド。テストで差し替える）、REX_AGENT_POLL（問い合わせの間隔の秒、既定 2）
+"""
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+
+REX = shlex.split(os.environ.get("REX_AGENT_REX", "rex"))
+POLL = float(os.environ.get("REX_AGENT_POLL", "2"))
+DONE_STATES = ["idle", "done", "blocked"]
+KIND_COMMANDS = {"claude": ["claude"], "codex": ["codex"]}
+ENTER_DELAY = 0.3  # 文字と Enter を同時に送ると、TUI が貼り付けの改行として扱うことがある
+
+
+def rex(*args):
+    p = subprocess.run([*REX, *args], capture_output=True, text=True)
+    if p.returncode != 0:
+        sys.stderr.write(p.stderr)
+        sys.exit(3 if p.returncode == 3 else 1)
+    return p.stdout
+
+
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False))
+
+
+def at(target):
+    """target を指す rex の引数。rex は既定で自分のセッションしか探さないので、ID ならセッションも同じ ID で指す。"""
+    return ["-s", target, "-b", target] if target.startswith("block:") else ["-b", target]
+
+
+def status(target, label=None):
+    records = json.loads(rex("block", "call", *at(target), "program_status")).get("records", [])
+    root = next((r for r in records if not r.get("id")), records[0] if records else {})
+    s = {"label": label or target, "state": root.get("state", "unknown")}
+    if target.startswith("block:"):
+        s["block_id"] = target
+    for k in ("kind", "app", "updated_at"):
+        if root.get(k):
+            s[k] = root[k]
+    if root.get("owner", {}).get("pid"):
+        s["pid"] = root["owner"]["pid"]
+    return s
+
+
+def deadline_of(ms):
+    return None if ms is None else time.monotonic() + ms / 1000
+
+
+def poll_until(target, ok, deadline, first=None, label=None, pid=None):
+    """ok(s) が真になるまで申告を問い合わせ、(最後の申告, "ok" | "timeout" | "exited") を返す。
+
+    一度 pid を見たあとに申告が消えるか pid が変われば、エージェントが終了した・入れ替わったとみなす
+    （working / blocked の申告はプロセスの終了で消える）。起動直後のまだ申告が無い間は終了と見なさない。
+    """
+    s = first or status(target, label)
+    while True:
+        pid = pid or s.get("pid")
+        if pid and s.get("pid") != pid:
+            return s, "exited"
+        if ok(s):
+            return s, "ok"
+        if deadline is not None and time.monotonic() >= deadline:
+            return s, "timeout"
+        time.sleep(POLL)
+        s = status(target, label)
+
+
+NOTES = {"exited": "エージェントが終了した（または入れ替わった）"}
+
+
+def finish(s, outcome, note=None):
+    if outcome != "ok":
+        s[outcome] = True
+        if note or outcome in NOTES:
+            s["note"] = note or NOTES[outcome]
+    emit(s)
+    return 0 if outcome == "ok" else 1
+
+
+def wait_states(target, until, deadline, first=None, label=None, pid=None):
+    return poll_until(target, lambda s: s["state"] in until, deadline, first, label, pid)
+
+
+def cmd_wait(a):
+    return finish(*wait_states(a.label, a.until or DONE_STATES, deadline_of(a.timeout)))
+
+
+def cmd_get(a):
+    emit(status(a.label))
+    return 0
+
+
+def cmd_read(a):
+    text = rex("capture", *at(a.label), "--trim")
+    lines = text.splitlines(keepends=True)
+    sys.stdout.write("".join(lines[-a.lines:] if a.lines else lines))
+    return 0
+
+
+def cmd_prompt(a):
+    before = status(a.label) if a.wait else None
+    rex("send", *at(a.label), "--", a.text)
+    time.sleep(ENTER_DELAY)
+    rex("send-key", *at(a.label), "enter")
+    if not a.wait:
+        return 0
+
+    def started(s):
+        return s["state"] == "working" or s.get("updated_at") != before.get("updated_at")
+
+    pid = before.get("pid")
+    s, outcome = poll_until(a.label, started, deadline_of(a.start_timeout), pid=pid)
+    if outcome == "timeout":
+        return finish(s, outcome, "送ったあと申告が変わらない（working にならない）")
+    if outcome == "exited":
+        return finish(s, outcome)
+    return finish(*wait_states(a.label, a.until or DONE_STATES, deadline_of(a.timeout), first=s, pid=pid))
+
+
+def cmd_list(a):
+    for sess in json.loads(rex("ls", "--json")).get("sessions", []):
+        for b in json.loads(rex("block", "ls", "-s", sess["session_id"], "--json")).get("blocks", []):
+            emit({"session": sess.get("label") or sess["session_id"], "block_id": b["block_id"], "label": b.get("label")})
+    return 0
+
+
+def cmd_start(a):
+    # 作る先のセッション（アンカーが別のセッションの ID ならそこ）で、同じラベルがないかを見る
+    scope = ["-s", a.anchor] if a.anchor and a.anchor.startswith("block:") else []
+    labels = [b.get("label") for b in json.loads(rex("block", "ls", *scope, "--json")).get("blocks", [])]
+    if a.label in labels:
+        print(f"rex-agent: ラベル {a.label} のペインが既にある", file=sys.stderr)
+        return 1
+    opts = ["run", "--json", "--label", a.label, "--focus=false"]
+    if a.split != "window":
+        anchor = a.anchor or os.environ.get("REX_BLOCK")
+        if not anchor:
+            print("rex-agent: --anchor か REX_BLOCK が要る（Rex の外では動かない）", file=sys.stderr)
+            return 2
+        opts += ["--split", a.split, *at(anchor)]
+    if a.cwd:
+        opts += ["-c", a.cwd]
+    for e in a.env:
+        opts += ["--env", e]
+    created = json.loads(rex(*opts, "--", *KIND_COMMANDS[a.kind]))
+    block = created["block_ids"][0]
+    s, outcome = wait_states(block, ["idle", "blocked"], deadline_of(a.timeout), label=a.label)
+    if outcome == "timeout":
+        return finish(s, outcome, "起動して idle にならない")
+    if outcome == "ok" and s["state"] == "blocked":
+        # Claude Code はフォルダの信頼の確認でも blocked を申告する。待っても進まないので返す
+        s["note"] = "起動中に blocked（フォルダの信頼の確認など）。read で画面を見る"
+        emit(s)
+        return 1
+    return finish(s, outcome)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="rex-agent")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("start")
+    p.add_argument("label")
+    p.add_argument("--kind", required=True, choices=sorted(KIND_COMMANDS))
+    p.add_argument("--split", default="right", choices=["right", "left", "above", "below", "window"])
+    p.add_argument("--anchor")
+    p.add_argument("--cwd")
+    p.add_argument("--env", action="append", default=[])
+    p.add_argument("--timeout", type=int, default=120000)
+    p.set_defaults(fn=cmd_start)
+
+    p = sub.add_parser("prompt")
+    p.add_argument("label")
+    p.add_argument("text")
+    p.add_argument("--wait", action="store_true")
+    p.add_argument("--until", action="append")
+    p.add_argument("--timeout", type=int)
+    p.add_argument("--start-timeout", type=int, default=60000)
+    p.set_defaults(fn=cmd_prompt)
+
+    p = sub.add_parser("wait")
+    p.add_argument("label")
+    p.add_argument("--until", action="append")
+    p.add_argument("--timeout", type=int)
+    p.set_defaults(fn=cmd_wait)
+
+    p = sub.add_parser("read")
+    p.add_argument("label")
+    p.add_argument("--lines", type=int)
+    p.set_defaults(fn=cmd_read)
+
+    p = sub.add_parser("get")
+    p.add_argument("label")
+    p.set_defaults(fn=cmd_get)
+
+    p = sub.add_parser("list")
+    p.set_defaults(fn=cmd_list)
+
+    a = ap.parse_args()
+    if getattr(a, "until", None) and a.cmd == "prompt" and not a.wait:
+        ap.error("--until は --wait と一緒に使う")
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
