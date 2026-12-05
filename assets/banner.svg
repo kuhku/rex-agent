@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" viewBox="0 0 1280 400" role="img" aria-labelledby="title desc">
+  <title id="title">rex-agent</title>
+  <desc id="desc">Start, prompt, wait for and read Claude Code / Codex panes in Rex. Three panes show Claude working, Codex done, and Claude blocked.</desc>
+  <style>
+    text { fill: #e6edf3; font-family: system-ui, sans-serif; font-size: 28px; }
+    .mono { font-family: 'PlemolJP Console NF', ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .heading { font-size: 96px; font-weight: 600; }
+    .window-title { font-size: 30px; font-weight: 600; }
+    .label { font-size: 26px; }
+    .blue { fill: #2f81f7; }
+    .green { fill: #3fb950; }
+    .yellow { fill: #d29922; }
+  </style>
+
+  <rect width="1280" height="400" fill="#0d1117"/>
+  <rect x="1.5" y="1.5" width="1277" height="397" rx="20" fill="#0d1117" stroke="#30363d" stroke-width="3"/>
+  <text class="mono heading" x="48" y="197">rex-agent</text>
+  <text x="51" y="248" textLength="790" lengthAdjust="spacingAndGlyphs">Start, prompt, wait for and read Claude Code / Codex panes in Rex</text>
+
+  <rect x="875" y="40" width="357" height="320" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="2"/>
+  <path d="M876 101V54Q876 41 889 41H1218Q1231 41 1231 54V101Z" fill="#161b22"/>
+  <path d="M875 101H1232" fill="none" stroke="#30363d" stroke-width="2"/>
+  <text class="mono window-title" x="896" y="82">Rex</text>
+
+  <g fill="#161b22" stroke="#30363d" stroke-width="2">
+    <rect x="895" y="115" width="317" height="70" rx="8"/>
+    <rect x="895" y="192" width="317" height="70" rx="8"/>
+    <rect x="895" y="269" width="317" height="70" rx="8"/>
+  </g>
+  <g class="mono label">
+    <text x="911" y="149">claude</text>
+    <text x="911" y="226">codex</text>
+    <text x="911" y="303">claude</text>
+    <text class="blue" x="1084" y="149">working</text>
+    <text class="green" x="1084" y="226">done</text>
+    <text class="yellow" x="1084" y="303">blocked</text>
+  </g>
+  <circle class="blue" cx="1068" cy="140" r="6"/>
+  <circle class="green" cx="1068" cy="217" r="6"/>
+  <circle class="yellow" cx="1068" cy="294" r="6"/>
+  <path d="M913 168H1020 M1032 168H1090 M913 245H995 M1007 245H1086 M913 322H1038 M1050 322H1099" fill="none" stroke="#30363d" stroke-width="4" stroke-linecap="round"/>
+</svg>
