@@ -10,11 +10,9 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
+        # 3.9 is not shipped with the newest runner images, so uv fetches each Python.
         python: ["3.9", "3.13"]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - run: python -m pip install pytest
-      - run: python -m pytest tests -q
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --python ${{ matrix.python }} --with pytest python -m pytest tests -q
