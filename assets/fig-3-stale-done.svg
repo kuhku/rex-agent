@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="ja" viewBox="0 0 1400 820" role="img" aria-labelledby="title desc">
+  <title id="title">前のターンの done の落とし穴</title>
+  <desc id="desc">次の依頼を送ってから working になるまで、前のターンの done が残る。送ってすぐ wait を張ると古い done を見て返ってしまう。prompt --wait は送る前の状態を控え、working を見てから今回の done で返る。</desc>
+  <style>
+    text { fill: #e6edf3; font-family: 'Hiragino Sans', 'Noto Sans JP', system-ui, sans-serif; font-size: 30px; }
+    .mono { font-family: 'PlemolJP Console NF', ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .heading { font-size: 48px; font-weight: 600; }
+    .label { font-size: 26px; }
+    .muted { fill: #8b949e; }
+    .blue { fill: #2f81f7; }
+    .green { fill: #3fb950; }
+    .red { fill: #ff7b72; }
+  </style>
+
+  <rect width="1400" height="820" fill="#0d1117"/>
+  <rect x="1" y="1" width="1398" height="818" rx="20" fill="#0d1117" stroke="#30363d" stroke-width="2"/>
+  <text class="heading" x="64" y="101">前のターンの <tspan class="mono">done</tspan> の落とし穴</text>
+  <path d="M64 140H1336" fill="none" stroke="#30363d" stroke-width="2"/>
+
+  <text class="label" x="403" y="207" text-anchor="middle">送る</text>
+  <text class="label muted" x="1174" y="207">時間</text>
+  <path d="M1244 198H1335 M1322 190L1335 198L1322 206" fill="none" stroke="#8b949e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="64" y="247" width="1272" height="82" rx="12" fill="#161b22" stroke="#30363d" stroke-width="2"/>
+  <path d="M80 323H390 M1083 323H1320" fill="none" stroke="#3fb950" stroke-width="3" stroke-linecap="round"/>
+  <path d="M415 323H663" fill="none" stroke="#3fb950" stroke-width="3" stroke-linecap="round" stroke-dasharray="6 7"/>
+  <path d="M689 323H1057" fill="none" stroke="#2f81f7" stroke-width="3" stroke-linecap="round"/>
+  <path d="M676 247V329 M1070 247V329" fill="none" stroke="#30363d" stroke-width="2"/>
+  <path d="M403 221V349" fill="none" stroke="#e6edf3" stroke-width="2"/>
+  <g class="label" text-anchor="middle">
+    <text x="233.5" y="295"><tspan class="mono green">done</tspan>（前のターン）</text>
+    <text x="539.5" y="295">古い <tspan class="mono green">done</tspan> が残る</text>
+    <text class="mono blue" x="873" y="295">working</text>
+    <text x="1203" y="295"><tspan class="mono green">done</tspan>（今回）</text>
+  </g>
+
+  <rect x="64" y="385" width="1272" height="150" rx="12" fill="#161b22" stroke="#30363d" stroke-width="2"/>
+  <text class="label red" x="96" y="432" font-weight="600">だめな例</text>
+  <text x="96" y="489">送ってすぐ <tspan class="mono">wait</tspan> を張る</text>
+  <path d="M448 479H566 M550 468L566 479L550 490" fill="none" stroke="#ff7b72" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="604" y="489">古い <tspan class="mono">done</tspan> を見て、すぐ返ってしまう</text>
+  <path d="M1251 469L1273 491 M1273 469L1251 491" fill="none" stroke="#ff7b72" stroke-width="4" stroke-linecap="round"/>
+
+  <rect x="64" y="563" width="1272" height="193" rx="12" fill="#161b22" stroke="#30363d" stroke-width="2"/>
+  <text class="label green" x="96" y="613" font-weight="600">よい例</text>
+  <text class="mono" x="207" y="613">prompt --wait</text>
+  <path d="M96 638H1304" fill="none" stroke="#30363d" stroke-width="2"/>
+  <text x="96" y="703">送る前の状態を控える</text>
+  <text x="543" y="703"><tspan class="mono">working</tspan> を見る</text>
+  <text x="960" y="703">今回の <tspan class="mono">done</tspan> で返る</text>
+  <path d="M428 693H510 M494 682L510 693L494 704 M804 693H927 M911 682L927 693L911 704" fill="none" stroke="#3fb950" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M1260 694L1270 704L1290 682" fill="none" stroke="#3fb950" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
