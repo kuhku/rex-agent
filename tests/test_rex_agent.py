@@ -19,6 +19,9 @@
  11. ブロックの ID（block:…）で指したときは、rex に -s でもその ID を渡す（rex は既定で自分のセッションの
      中しか探さないため。別のセッションのペインにも届く）。ラベルで指したときは自分のセッションの中だけ。
      list は全セッションのブロックを、セッション名・ID・ラベルで 1 行ずつ出す
+ 12. start --model / --effort は起動するコマンドに渡す。codex は `-m <model>` と
+     `-c model_reasoning_effort=<effort>`、claude は `--model <model>` と `--effort <effort>`。
+     指定しなければ引数なしで起動する（config の既定で走る）
  10. 待っている間にエージェントが終了した（申告が消えた）か入れ替わった（申告の pid が変わった）ら、
      時間切れを待たずに exit 1 と exited: true で返す（herdr の agent_not_running にあたる）。
      起動直後のまだ申告の無い状態は終了と見なさない
@@ -264,3 +267,26 @@ def test_list_all_sessions(rex):
     rows = [json.loads(l) for l in p.stdout.splitlines()]
     assert {"session": "webapp", "block_id": "block:webapp-0", "label": "1234"} in rows
     assert len(rows) == 3
+
+
+def _start_cmd(rex, kind, *extra):
+    sc = {"blocks": [], "block_id": "block:abc", "status": [rec("idle", "T1")]}
+    p, calls = rex(sc, "start", "x", "--kind", kind, *extra)
+    assert p.returncode == 0, p.stderr
+    run = next(c for c in calls if c[0] == "run")
+    return run[run.index("--") + 1:]
+
+
+def test_start_codex_with_model_and_effort(rex):
+    cmd = _start_cmd(rex, "codex", "--model", "gpt-6.2-sol", "--effort", "high")
+    assert cmd == ["codex", "-m", "gpt-6.2-sol", "-c", "model_reasoning_effort=high"]
+
+
+def test_start_claude_with_model_and_effort(rex):
+    cmd = _start_cmd(rex, "claude", "--model", "opus", "--effort", "medium")
+    assert cmd == ["claude", "--model", "opus", "--effort", "medium"]
+
+
+def test_start_without_model_keeps_bare_command(rex):
+    assert _start_cmd(rex, "codex") == ["codex"]
+    assert _start_cmd(rex, "claude") == ["claude"]

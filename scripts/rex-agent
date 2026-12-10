@@ -2,7 +2,7 @@
 """rex-agent — Rex のペインで動く Claude Code / Codex を、herdr の agent 系コマンドのように操作する.
 
   rex-agent start <label> --kind claude|codex [--split right|below|left|above|window] [--anchor BLOCK]
-                  [--cwd DIR] [--env NAME=VALUE]... [--timeout MS]
+                  [--cwd DIR] [--env NAME=VALUE]... [--model MODEL] [--effort LEVEL] [--timeout MS]
   rex-agent prompt <label> <text> [--wait] [--until STATE]... [--timeout MS] [--start-timeout MS]
   rex-agent wait <label> [--until STATE]... [--timeout MS]
   rex-agent read <label> [--lines N]
@@ -41,6 +41,9 @@ REX = shlex.split(os.environ.get("REX_AGENT_REX", "rex"))
 POLL = float(os.environ.get("REX_AGENT_POLL", "2"))
 DONE_STATES = ["idle", "done", "blocked"]
 KIND_COMMANDS = {"claude": ["claude"], "codex": ["codex"]}
+# --model / --effort を、それぞれの CLI の書き方で起動コマンドに足す。指定が無ければ config の既定で走る
+MODEL_ARGS = {"claude": lambda m: ["--model", m], "codex": lambda m: ["-m", m]}
+EFFORT_ARGS = {"claude": lambda e: ["--effort", e], "codex": lambda e: ["-c", f"model_reasoning_effort={e}"]}
 ENTER_DELAY = 0.3  # 文字と Enter を同時に送ると、TUI が貼り付けの改行として扱うことがある
 
 
@@ -175,7 +178,12 @@ def cmd_start(a):
         opts += ["-c", a.cwd]
     for e in a.env:
         opts += ["--env", e]
-    created = json.loads(rex(*opts, "--", *KIND_COMMANDS[a.kind]))
+    cmd = list(KIND_COMMANDS[a.kind])
+    if a.model:
+        cmd += MODEL_ARGS[a.kind](a.model)
+    if a.effort:
+        cmd += EFFORT_ARGS[a.kind](a.effort)
+    created = json.loads(rex(*opts, "--", *cmd))
     block = created["block_ids"][0]
     s, outcome = wait_states(block, ["idle", "blocked"], deadline_of(a.timeout), label=a.label)
     if outcome == "timeout":
@@ -199,6 +207,8 @@ def main():
     p.add_argument("--anchor")
     p.add_argument("--cwd")
     p.add_argument("--env", action="append", default=[])
+    p.add_argument("--model")
+    p.add_argument("--effort")
     p.add_argument("--timeout", type=int, default=120000)
     p.set_defaults(fn=cmd_start)
 

@@ -49,7 +49,7 @@ Or clone the repo and put `scripts/rex-agent` on your `PATH`. You need Rex and P
 
 | Command | What it does |
 |---|---|
-| `start <label> --kind claude\|codex` | Open a pane, start the agent and wait until it accepts input. Options: `--split right\|left\|above\|below\|window`, `--cwd`, `--env NAME=VALUE` |
+| `start <label> --kind claude\|codex` | Open a pane, start the agent and wait until it accepts input. Options: `--split right\|left\|above\|below\|window`, `--cwd`, `--env NAME=VALUE`, `--model`, `--effort` (passed to the agent in its own syntax; omitted, the agent uses its configured default) |
 | `prompt <label> <text> [--wait]` | Type the text and press Enter. With `--wait`, block until the turn is over |
 | `wait <label>` | Block until the state is `idle`, `done` or `blocked` (change with `--until`) |
 | `read <label> [--lines N]` | Print the end of the pane, scrollback included |

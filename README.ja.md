@@ -49,7 +49,7 @@ chmod +x ~/.local/bin/rex-agent
 
 | コマンド | すること |
 |---|---|
-| `start <label> --kind claude\|codex` | ペインを立ててエージェントを起動し、入力を受け付けるまで待つ。`--split right\|left\|above\|below\|window`、`--cwd`、`--env NAME=VALUE` |
+| `start <label> --kind claude\|codex` | ペインを立ててエージェントを起動し、入力を受け付けるまで待つ。`--split right\|left\|above\|below\|window`、`--cwd`、`--env NAME=VALUE`、`--model`、`--effort`（それぞれの CLI の書き方で渡す。指定しなければエージェントの設定の既定で動く） |
 | `prompt <label> <text> [--wait]` | 文字を送って Enter を押す。`--wait` を付けると、そのターンが終わるまで待つ |
 | `wait <label>` | 状態が `idle`・`done`・`blocked` のどれかになるまで待つ（`--until` で変えられる） |
 | `read <label> [--lines N]` | ペインの末尾を、履歴も含めて出す |
