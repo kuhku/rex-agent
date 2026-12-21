@@ -15,6 +15,7 @@ FAKE_REX_SCENARIO の JSON ファイルで振る舞いを決め、呼ばれた�
 import json
 import os
 import sys
+import time
 
 scenario_path = os.environ["FAKE_REX_SCENARIO"]
 with open(scenario_path) as f:
@@ -23,6 +24,7 @@ with open(os.environ["FAKE_REX_LOG"], "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
 
 args = sys.argv[1:]
+time.sleep(sc.get("delay", 0))
 
 if sc.get("missing"):
     print('Error: block target "x" not found', file=sys.stderr)
@@ -45,6 +47,13 @@ elif args[:2] == ["ls", "--json"]:
     print(json.dumps({"sessions": [{"session_id": f"session:{n}", "label": n} for n in sc.get("sessions", {})]}))
 elif args[0] == "capture":
     sys.stdout.write(sc.get("capture", ""))
+elif args[0] == "new":
+    print(json.dumps({"session_id":"session:test","initial_windows":[{"window_id":"window:test","block_ids":["block:new"]}]}))
+elif args[:2] == ["block", "call"] and "process" in args:
+    proc = sc["processes"].pop(0)
+    with open(scenario_path, "w") as f:
+        json.dump(sc, f)
+    print(json.dumps({"foreground": proc}))
 elif args[0] == "run":
     print(json.dumps({"block_ids": [sc.get("block_id", "block:new")], "split_ids": ["split:x"]}))
 elif args[0] in ("send", "send-key"):

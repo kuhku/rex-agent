@@ -18,16 +18,18 @@
 **rex-agent** は、[Rex](https://www.superlogical.com/rex/) のペインで動く AI エージェントを外から操作するための小さなヘルパーです。Claude Code や Codex のペインを立てて、頼んで、本当に終わるまで待って、書いたものを読む。Python のファイル 1 つで、標準ライブラリしか使いません。
 
 ```sh
-rex-agent start review-codex --kind codex --split right
-rex-agent prompt review-codex "review.md を読んで、その指示に従ってください" --wait
-rex-agent read review-codex --lines 40
+rex-agent start review-codex --kind codex --anchor "$REX_BLOCK"
+rex-agent prompt review-codex "review.md を読んで、その指示に従ってください" --session "$REX_BLOCK" --wait
+rex-agent read review-codex --session "$REX_BLOCK" --lines 40
 ```
+
+`REX_BLOCK` は、いま入力しているペインの ID です。Rex がどのペインにも設定します。
 
 ## なぜ作ったか
 
 エージェント向けのマルチプレクサの多くは、エージェントの状態を画面から推測します。画面の下に `esc to interrupt` と出ていれば作業中、という具合です。このやり方は、エージェントの表示が変わるたびに崩れます。
 
-Rex では、プログラムが自分の状態を端末に申告できます（OSC 7501 の program status）。Claude Code も Codex も、もう申告しています。rex-agent はその申告を読むだけなので、画面の文字は見ません。
+Rex では、プログラムが自分の状態を端末に申告できます（OSC 7501 の program status）。Claude Code も Codex も、もう申告しています。rex-agent は、作業中か終わったかをこの申告で判断するので、画面から推測しません。画面を読むのは、Codex が `--effort` を受け付けたかを確かめるときだけです（下の `start` を参照）。
 
 <p align="center">
   <img src="assets/fig-1-guess-vs-report.svg" alt="画面の文字から推測するやり方と、エージェント本人が状態を申告するやり方" width="100%">
@@ -49,14 +51,14 @@ chmod +x ~/.local/bin/rex-agent
 
 | コマンド | すること |
 |---|---|
-| `start <label> --kind claude\|codex` | ペインを立ててエージェントを起動し、入力を受け付けるまで待つ。`--split right\|left\|above\|below\|window`、`--cwd`、`--env NAME=VALUE`、`--model`、`--effort`（それぞれの CLI の書き方で渡す。指定しなければエージェントの設定の既定で動く） |
-| `prompt <label> <text> [--wait]` | 文字を送って Enter を押す。`--wait` を付けると、そのターンが終わるまで待つ |
+| `start <label> --kind claude\|codex\|agy` | ペインを立ててエージェントを起動し、入力を受け付けるまで待つ。場所は、`--anchor block:ID` でそのペインを分割する（`--split right\|left\|above\|below`、`window` ならそのセッションに新しいタブ）、`--session session:ID --split window` でそのセッションにタブを開く、`--new-session 名前` で新しいセッションを作る、のどれか。ほかに `--cwd`、`--env NAME=VALUE`、`--model`、`--effort`。指定しなければエージェントの設定の既定で動く。Codex の `--effort` は起動後に `/model … --reasoning=…` で設定し、画面に切り替えの表示が出なければ `start` は失敗する |
+| `prompt <label> <text> [--wait]` | 文字を貼り付けて Enter を押す。`--wait` を付けると、そのターンが終わるまで待つ。エージェントが入力待ち（`idle` か `done`）のときだけ送り、そうでなければ送らずに `1` で終わる |
 | `wait <label>` | 状態が `idle`・`done`・`blocked` のどれかになるまで待つ（`--until` で変えられる） |
 | `read <label> [--lines N]` | ペインの末尾を、履歴も含めて出す |
 | `get <label>` | 今の状態を 1 行の JSON で出す |
 | `list` | 全セッションのペインを、セッション名・ID・ラベルで出す |
 
-`<label>` はペインのラベルか、ブロックの ID（`block:…`）です。ラベルは自分のセッションの中だけで探します。別のセッションのペインは、`list` で ID を引いて指してください。
+`<label>` はペインのラベルか、ブロックの ID（`block:…`）です。ラベルで指すときは `--session` が要ります。`session:ID` か、そのセッションのどれかのブロックの ID（`"$REX_BLOCK"` など）を渡してください。エージェントのシェルは、画面に見えているペインで動いているとは限らないので、rex-agent はどのセッションかを推測しません。`list` で全ペインと ID を見られます。
 
 出力は `read` 以外、1 行の JSON です。終了コードは `0` が成功、`1` が時間切れ・エージェントの終了・失敗、`2` が使い方の誤り、`3` がペインが見つからない、です。
 
@@ -75,6 +77,9 @@ chmod +x ~/.local/bin/rex-agent
 - **待っている間にエージェントが終了した**：時間切れまで待たずに、`exited: true` を付けてすぐ返る
 - **起動中に止まった**（Claude Code の「このフォルダを信頼しますか」など）：`start` は勝手に答えず、そこで返る
 - **承認を文章で求めてきた**：そのターンは `blocked` ではなく `done` で終わる。何を聞かれたかは `read` で読む
+- **長い依頼・複数行の依頼**：まとめて 1 回の貼り付け（bracketed paste）として送るので、改行は依頼の一部として入り、最後の Enter で送信される。そのまま打ち込むと、Codex は長い依頼の Enter を取りこぼすことがある。Antigravity には改行のない 1 行で送る
+- **同じペインに 2 か所から送った**：ペインごとのロックファイル（`$CODEX_HOME/tmp/rex-delivery`、既定は `~/.codex` の下）で、後から来た `prompt` を失敗させ、2 つの依頼が混ざらないようにする
+- **ペインの中身が入れ替わった**：`--expect-pid PID --expect-app codex|claude-code|antigravity` を付けると、貼り付ける前と Enter を押す前にプロセスを確かめ、違っていれば何も送らない
 
 ## 別のマシンに向ける
 
@@ -86,7 +91,7 @@ REX_AGENT_REX="rex -S my-server" rex-agent list
 
 ## 確かめた版
 
-Rex 1.0.1、Claude Code 2.1.337、Codex 0.173〜0.174 で確かめています。状態の申告はまだ新しい仕組みなので、版が上がると動きが変わるかもしれません。
+Rex 1.0.1、Claude Code 2.1.353、Codex 0.179.0 で確かめています。状態の申告はまだ新しい仕組みなので、版が上がると動きが変わるかもしれません。
 
 ## 開発
 

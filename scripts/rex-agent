@@ -1,55 +1,34 @@
 #!/usr/bin/env python3
-"""rex-agent — Rex のペインで動く Claude Code / Codex を、herdr の agent 系コマンドのように操作する.
-
-  rex-agent start <label> --kind claude|codex [--split right|below|left|above|window] [--anchor BLOCK]
-                  [--cwd DIR] [--env NAME=VALUE]... [--model MODEL] [--effort LEVEL] [--timeout MS]
-  rex-agent prompt <label> <text> [--wait] [--until STATE]... [--timeout MS] [--start-timeout MS]
-  rex-agent wait <label> [--until STATE]... [--timeout MS]
-  rex-agent read <label> [--lines N]
-  rex-agent get <label>
-  rex-agent list
-
-<label> はブロックのラベルか ID（block:…）。ラベルは自分（REX_BLOCK）のセッションの中だけで探す。
-別のセッションのペインは ID で指す（list で引ける）。ID なら rex に -s でも渡し、そのブロックのセッションで探させる。
-
-状態は、プログラムが自分で申告する Rex の program status（OSC 7501）を `rex block call program_status`
-で読む。Claude Code と Codex はどちらも申告する（idle / working / done / blocked。blocked には
-kind = permission / question / auth）。画面からの推測はしない。
-
-- wait の既定は idle / done / blocked のどれかで返る（herdr の agent wait と同じ）。正常に終わると done、
-  中断すると idle、承認画面で blocked になる
-- 前のターンの done は次に送るまで残る。prompt --wait は送る前の申告を控え、それから変わる（working を
-  見る、または updated_at が変わる）まで待ってから待ち終わりを待つ。送った直後に wait だけを張ると、
-  前のターンの done ですぐ返るので、送って待つときは prompt --wait を使う
-- 文章で「承認しますか？」と聞く返事は done になる。質問かどうかは read で本文を読んで決める
-
-出力は状態を 1 行の JSON（label・state・kind・app・updated_at。start は block_id も）。read だけは画面の文字。
-時間切れは timeout: true、待っている間にエージェントが終了・入れ替わったら exited: true（どちらも exit 1）。
-exit: 0 成功 / 1 時間切れ・終了・失敗 / 2 使い方の誤り / 3 ペインが見つからない・ラベルが曖昧（rex と同じ）
-
-環境変数: REX_AGENT_REX（rex コマンド。テストで差し替える）、REX_AGENT_POLL（問い合わせの間隔の秒、既定 2）
-"""
+"""Rex の program_status を使って Codex / Claude Code / Antigravity のペインを操作する。"""
 import argparse
+import fcntl
+import hashlib
 import json
 import os
+from pathlib import Path
+import re
 import shlex
+from contextlib import contextmanager
+import stat
 import subprocess
 import sys
 import time
 
 REX = shlex.split(os.environ.get("REX_AGENT_REX", "rex"))
 POLL = float(os.environ.get("REX_AGENT_POLL", "2"))
-DONE_STATES = ["idle", "done", "blocked"]
-KIND_COMMANDS = {"claude": ["claude"], "codex": ["codex"]}
-# --model / --effort を、それぞれの CLI の書き方で起動コマンドに足す。指定が無ければ config の既定で走る
-MODEL_ARGS = {"claude": lambda m: ["--model", m], "codex": lambda m: ["-m", m]}
-EFFORT_ARGS = {"claude": lambda e: ["--effort", e], "codex": lambda e: ["-c", f"model_reasoning_effort={e}"]}
-ENTER_DELAY = 0.3  # 文字と Enter を同時に送ると、TUI が貼り付けの改行として扱うことがある
+CALL_TIMEOUT = float(os.environ.get("REX_AGENT_CALL_TIMEOUT", "30"))
+ENTER_DELAY = 0.3  # 文字と同時に Enter を送ると TUI が貼り付けの改行として扱うことがある
+DONE_STATES = ("idle", "done", "blocked")
+APPS = {"codex": "codex", "claude": "claude-code", "agy": "antigravity"}
 
 
 def rex(*args):
-    p = subprocess.run([*REX, *args], capture_output=True, text=True)
-    if p.returncode != 0:
+    try:
+        p = subprocess.run([*REX, *args], capture_output=True, text=True, timeout=CALL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        # TimeoutExpired の文字列表現には依頼本文や起動時の環境変数も含まれる。
+        sys.exit("rex-agent: rex timeout。送信・起動済みかを確認してから再開してください")
+    if p.returncode:
         sys.stderr.write(p.stderr)
         sys.exit(3 if p.returncode == 3 else 1)
     return p.stdout
@@ -59,191 +38,418 @@ def emit(obj):
     print(json.dumps(obj, ensure_ascii=False))
 
 
-def at(target):
-    """target を指す rex の引数。rex は既定で自分のセッションしか探さないので、ID ならセッションも同じ ID で指す。"""
-    return ["-s", target, "-b", target] if target.startswith("block:") else ["-b", target]
+def blocks(session):
+    return json.loads(rex("block", "ls", "-s", session, "--json"))["blocks"]
 
 
-def status(target, label=None):
-    records = json.loads(rex("block", "call", *at(target), "program_status")).get("records", [])
-    root = next((r for r in records if not r.get("id")), records[0] if records else {})
-    s = {"label": label or target, "state": root.get("state", "unknown")}
-    if target.startswith("block:"):
-        s["block_id"] = target
+def at(block):
+    # 完全なブロック ID はセッション指定にも使える。共有プロセスの REX_BLOCK に依存しない。
+    return ["-s", block, "-b", block]
+
+
+def is_id(value, kind):
+    prefix, _, suffix = value.partition(":")
+    return prefix == kind and bool(suffix.strip())
+
+
+def resolve(target, session):
+    if not session:
+        return target
+    key = "block_id" if target.startswith("block:") else "label"
+    matches = [b["block_id"] for b in blocks(session) if b.get(key) == target]
+    if len(matches) != 1:
+        print(f"rex-agent: {session} 内の {target} に {len(matches)} 件一致。list で ID を確認してください", file=sys.stderr)
+        sys.exit(3)
+    return matches[0]
+
+
+def status(block, label):
+    records = json.loads(rex("block", "call", *at(block), "program_status")).get("records", [])
+    # 子の作業だけが残っていても、親が入力可能だとは判断できない。
+    root = next((r for r in records if not r.get("id")), {})
+    s = {"label": label, "block_id": block, "state": root.get("state", "unknown")}
     for k in ("kind", "app", "updated_at"):
         if root.get(k):
             s[k] = root[k]
-    if root.get("owner", {}).get("pid"):
+    if isinstance(root.get("owner"), dict) and root["owner"].get("pid"):
         s["pid"] = root["owner"]["pid"]
+    if s.get("app") == APPS["agy"] and not s.get("pid") and s["state"] != "blocked":
+        s["state"] = "unknown"
     return s
 
 
-def deadline_of(ms):
-    return None if ms is None else time.monotonic() + ms / 1000
-
-
-def poll_until(target, ok, deadline, first=None, label=None, pid=None):
-    """ok(s) が真になるまで申告を問い合わせ、(最後の申告, "ok" | "timeout" | "exited") を返す。
-
-    一度 pid を見たあとに申告が消えるか pid が変われば、エージェントが終了した・入れ替わったとみなす
-    （working / blocked の申告はプロセスの終了で消える）。起動直後のまだ申告が無い間は終了と見なさない。
-    """
-    s = first or status(target, label)
+def poll_until(block, label, ok, timeout, first=None, pid=None, app=None):
+    """起動直後の申告待ちを許し、一度確認した PID が消失・交代したら終了を返す。"""
+    deadline = None if timeout is None else time.monotonic() + timeout / 1000
+    s = first or status(block, label)
     while True:
         pid = pid or s.get("pid")
-        if pid and s.get("pid") != pid:
+        if (pid and s.get("pid") != pid) or (app and s.get("app") != app):
             return s, "exited"
         if ok(s):
             return s, "ok"
-        if deadline is not None and time.monotonic() >= deadline:
-            return s, "timeout"
-        time.sleep(POLL)
-        s = status(target, label)
-
-
-NOTES = {"exited": "エージェントが終了した（または入れ替わった）"}
+        delay = POLL
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return s, "timeout"
+            delay = min(delay, remaining)
+        time.sleep(delay)
+        s = status(block, label)
 
 
 def finish(s, outcome, note=None):
-    if outcome != "ok":
+    if outcome == "exited":
+        note = "エージェントが終了したか、別のプロセスに交代した"
+    if outcome in ("timeout", "exited"):
         s[outcome] = True
-        if note or outcome in NOTES:
-            s["note"] = note or NOTES[outcome]
+    if note:
+        s["note"] = note
     emit(s)
     return 0 if outcome == "ok" else 1
 
 
-def wait_states(target, until, deadline, first=None, label=None, pid=None):
-    return poll_until(target, lambda s: s["state"] in until, deadline, first, label, pid)
-
-
-def cmd_wait(a):
-    return finish(*wait_states(a.label, a.until or DONE_STATES, deadline_of(a.timeout)))
+def cmd_wait(a, first=None, pid=None, app=None):
+    states = a.until or DONE_STATES
+    return finish(*poll_until(a.block, a.label, lambda s: s["state"] in states, a.timeout, first, pid, app))
 
 
 def cmd_get(a):
-    emit(status(a.label))
+    emit(status(a.block, a.label))
     return 0
 
 
 def cmd_read(a):
-    text = rex("capture", *at(a.label), "--trim")
+    text = rex("capture", *at(a.block), "--trim")
     lines = text.splitlines(keepends=True)
     sys.stdout.write("".join(lines[-a.lines:] if a.lines else lines))
     return 0
 
 
+def check_claude(a, saved):
+    # 任意の機能。同じフォルダに claude_identity.py を置いたときだけ使え、単体の rex-agent には不要。
+    module = Path(__file__).resolve().with_name("claude_identity.py")
+    if not module.is_file():
+        raise ValueError(f"--expect-claude には {module} が必要です")
+    from claude_identity import claude_identity
+
+    process = json.loads(rex("block", "call", *at(a.block), "process"))
+    if not isinstance(process, dict) or claude_identity(a.block, a.expect_pid, process["foreground"]) != saved:
+        raise ValueError("Claude の会話または作業先が変わりました。入力欄を確認してください")
+
+
+@contextmanager
+def pane_lock(block):
+    # 同じペインに送るすべての呼び出し元が同じロックを使い、貼付から待機終了まで保持する。
+    home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
+    locks = home / "tmp/rex-delivery"
+    locks.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = locks / (hashlib.sha256(block.encode()).hexdigest() + ".lock")
+    # 他プロセスが開いた inode と同じものを使い続けるため、解放時も削除しない。
+    flags = os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags, 0o600)) as lock:
+        info = os.fstat(lock.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+            raise ValueError("ペインのロックが自分専用の通常ファイルではありません")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("同じペインへの送信が進行中です。重複送信せず状態を確認してください")
+        yield
+
+
 def cmd_prompt(a):
-    before = status(a.label) if a.wait else None
-    rex("send", *at(a.label), "--", a.text)
+    with pane_lock(a.block):
+        return send_prompt(a)
+
+
+def check_target(a, saved):
+    if a.expect_claude:
+        check_claude(a, saved)
+    if a.expect_app == APPS["agy"]:
+        fg = json.loads(rex("block", "call", *at(a.block), "process")).get("foreground")
+        if (not isinstance(fg, dict) or fg.get("pid") != a.expect_pid or fg.get("name") != "agy"
+                or not fg.get("cwd") or not Path(fg["cwd"]).is_absolute()
+                or Path(fg["cwd"]).resolve(strict=True) != Path.cwd()):
+            raise ValueError("Antigravity の前面プロセスか作業先が異なります。入力欄を確認してください")
+
+
+def as_paste(text, app):
+    # 括弧付き貼り付けで一度に渡す。素の流し込みだと Codex は長い依頼を取り込み終える前に届いた Enter を
+    # 貼り付けの中の改行として扱い、送信されない。Antigravity は 1 行だけなので包まない。
+    return text if app == APPS["agy"] else f"\x1b[200~{text}\x1b[201~"
+
+
+def send_prompt(a):
+    saved = json.load(sys.stdin) if a.expect_claude else None
+    before = status(a.block, a.label)
+    if a.expect_pid and (before.get("pid"), before.get("app")) != (a.expect_pid, a.expect_app):
+        return finish(before, "error", "指定した PID・アプリと一致しないため送信しなかった")
+    if before.get("app") == APPS["agy"] and not a.expect_pid:
+        return finish(before, "error", "Antigravity は --expect-pid と --expect-app antigravity が必要です")
+    if before.get("app") not in APPS.values() or before["state"] not in ("idle", "done"):
+        return finish(before, "error", "入力待ちの Codex / Claude Code / Antigravity を確認できないため送信しなかった")
+    check_target(a, saved)
+    rex("send", *at(a.block), "--", as_paste(a.text, before.get("app")))
     time.sleep(ENTER_DELAY)
-    rex("send-key", *at(a.label), "enter")
+    if a.expect_pid:
+        before = status(a.block, a.label)
+        if ((before.get("pid"), before.get("app")) != (a.expect_pid, a.expect_app)
+                or before["state"] not in ("idle", "done")):
+            return finish(before, "error", "貼り付け後に対象か状態が変わった。Enter は未送信。入力欄を確認してください")
+    check_target(a, saved)
+    rex("send-key", *at(a.block), "enter")
     if not a.wait:
         return 0
 
     def started(s):
-        return s["state"] == "working" or s.get("updated_at") != before.get("updated_at")
+        if a.expect_app == APPS["agy"]:
+            # 同じ状態の時刻更新だけでは今回の応答とは限らない。短い応答は画面で確かめる。
+            return s["state"] in ("working", "blocked")
+        # 短い応答は working を観測する前に終わる。前回の done とは更新時刻で区別する。
+        return s["state"] == "working" or (s.get("updated_at") and s["updated_at"] != before.get("updated_at"))
 
     pid = before.get("pid")
-    s, outcome = poll_until(a.label, started, deadline_of(a.start_timeout), pid=pid)
-    if outcome == "timeout":
-        return finish(s, outcome, "送ったあと申告が変わらない（working にならない）")
-    if outcome == "exited":
-        return finish(s, outcome)
-    return finish(*wait_states(a.label, a.until or DONE_STATES, deadline_of(a.timeout), first=s, pid=pid))
+    s, outcome = poll_until(a.block, a.label, started, a.start_timeout, pid=pid, app=a.expect_app)
+    if outcome != "ok":
+        return finish(s, outcome, "送信後に新しいターンの開始を確認できなかった")
+    return cmd_wait(a, first=s, pid=pid, app=a.expect_app)
 
 
-def cmd_list(a):
+def cmd_list():
     for sess in json.loads(rex("ls", "--json")).get("sessions", []):
-        for b in json.loads(rex("block", "ls", "-s", sess["session_id"], "--json")).get("blocks", []):
-            emit({"session": sess.get("label") or sess["session_id"], "block_id": b["block_id"], "label": b.get("label")})
+        sid = sess["session_id"]
+        for b in blocks(sid):
+            emit({"session": sess.get("label") or sid, "session_id": sid,
+                  "block_id": b["block_id"], "label": b.get("label")})
     return 0
 
 
-def cmd_start(a):
-    # 作る先のセッション（アンカーが別のセッションの ID ならそこ）で、同じラベルがないかを見る
-    scope = ["-s", a.anchor] if a.anchor and a.anchor.startswith("block:") else []
-    labels = [b.get("label") for b in json.loads(rex("block", "ls", *scope, "--json")).get("blocks", [])]
-    if a.label in labels:
-        print(f"rex-agent: ラベル {a.label} のペインが既にある", file=sys.stderr)
-        return 1
-    opts = ["run", "--json", "--label", a.label, "--focus=false"]
-    if a.split != "window":
-        anchor = a.anchor or os.environ.get("REX_BLOCK")
-        if not anchor:
-            print("rex-agent: --anchor か REX_BLOCK が要る（Rex の外では動かない）", file=sys.stderr)
-            return 2
-        opts += ["--split", a.split, *at(anchor)]
-    if a.cwd:
-        opts += ["-c", a.cwd]
-    for e in a.env:
-        opts += ["--env", e]
-    cmd = list(KIND_COMMANDS[a.kind])
+ROLES = ("impl", "support", "review", "delivery", "advisor", "qa")
+
+
+def profiles():
+    path = Path(__file__).resolve().parents[1] / "roles.json"
+    if not path.is_file():
+        raise ValueError(f"--role と profiles には {path} が必要です")
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or set(data) != set(ROLES):
+        raise ValueError("roles.json の役割が不正です")
+    for role, entries in data.items():
+        if not isinstance(entries, list) or not entries or (role != "qa" and len(entries) != 1):
+            raise ValueError("代替候補を複数指定できるのは QA だけです")
+        for entry in entries:
+            if (not isinstance(entry, dict) or set(entry) - {"kind", "model", "effort"}
+                    or not all(isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", x)
+                               for x in entry.values()) or entry.get("kind") not in APPS):
+                raise ValueError("roles.json の起動設定が不正です")
+    return data
+
+
+def launch_command(a):
+    cmd = [a.kind]
     if a.model:
-        cmd += MODEL_ARGS[a.kind](a.model)
-    if a.effort:
-        cmd += EFFORT_ARGS[a.kind](a.effort)
-    created = json.loads(rex(*opts, "--", *cmd))
-    block = created["block_ids"][0]
-    s, outcome = wait_states(block, ["idle", "blocked"], deadline_of(a.timeout), label=a.label)
+        cmd += ["-m" if a.kind == "codex" else "--model", a.model]
+    # Codex の effort は起動後に /model で設定する（set_codex_effort）。-c・-p で設定を上書きして起動すると、
+    # Rex への再開記録（OSC 7577: PID と会話 ID の組）が出ず、外から会話を特定できない。
+    if a.effort and a.kind != "codex":
+        cmd += ["--effort", a.effort]
+    return cmd
+
+
+def set_codex_effort(block, a):
+    """/model で effort を設定し、画面の切替の表示が指定どおりかを確かめる。問題があれば理由を返す。"""
+    text = " ".join(["/model", *([a.model] if a.model else []), f"--reasoning={a.effort}"])
+    with pane_lock(block):
+        rex("send", *at(block), "--", as_paste(text, APPS["codex"]))
+        time.sleep(ENTER_DELAY)
+        rex("send-key", *at(block), "enter")
+    deadline = None if a.timeout is None else time.monotonic() + a.timeout / 1000
+    while True:
+        lines = rex("capture", *at(block), "--trim").splitlines()
+        changed = [l.split("Model changed to ", 1)[1].split() for l in lines if "Model changed to " in l]
+        if changed:
+            model, effort = (changed[-1] + ["", ""])[:2]
+            if effort == a.effort and (not a.model or model == a.model):
+                return None
+            return f"/model の切替の表示が指定と違う（{model} {effort}）"
+        if any(l.lstrip().startswith("■") for l in lines):
+            return "/model が拒否された。read で画面を確認してください"
+        if deadline is not None and time.monotonic() >= deadline:
+            return "/model の切替を画面で確認できなかった"
+        time.sleep(POLL)
+
+
+def launch_in_shell(a, cmd):
+    # QA の交代専用。既存シェルには対話型 CLI と検査済みのモデル指定だけを送る。
+    if not all(re.fullmatch(r"[A-Za-z0-9_.=+-]+", part) for part in cmd):
+        raise ValueError("シェル起動引数が不正です")
+
+    def check_shell():
+        proc = json.loads(rex("block", "call", *at(a.in_shell), "process"))["foreground"]
+        if (not isinstance(proc, dict) or proc.get("pid") != a.shell_pid
+                or proc.get("name") not in ("zsh", "bash", "fish")
+                or not proc.get("cwd") or not Path(proc["cwd"]).is_absolute()
+                or Path(proc["cwd"]).resolve(strict=True) != Path(a.cwd).resolve(strict=True)):
+            raise ValueError("起動先のシェルまたは作業先が違います。入力欄を確認してください")
+
+    with pane_lock(a.in_shell):
+        check_shell()
+        rex("send", *at(a.in_shell), "--", shlex.join(cmd))
+        time.sleep(ENTER_DELAY)
+        check_shell()
+        rex("send-key", *at(a.in_shell), "enter")
+    return a.in_shell
+
+
+def cmd_start(a):
+    cmd = launch_command(a)
+    ids = {}
+    common = ["--json"]
+    if a.cwd:
+        common += ["-c", a.cwd]
+    for e in a.env:
+        common += ["--env", e]
+    if a.new_session:
+        session = json.loads(rex("new", a.new_session, "--window", a.label, *common, "--", *cmd))
+        window = session["initial_windows"][0]
+        block = window["block_ids"][0]
+        ids = dict(session_id=session["session_id"], window_id=window["window_id"])
+    elif a.in_shell:
+        block = launch_in_shell(a, cmd)
+    else:
+        session = a.anchor or a.session
+        if any(b.get("label") == a.label for b in blocks(session)):
+            print(f"rex-agent: ラベル {a.label} のペインが既にある", file=sys.stderr)
+            return 1
+        opts = ["run", "-s", session, *common, "--label", a.label, "--focus=false"]
+        if a.split != "window":
+            opts += ["--split", a.split, "-b", a.anchor]
+        block = json.loads(rex(*opts, "--", *cmd))["block_ids"][0]
+
+    def ready(s):
+        return s["state"] == "blocked" or (s["state"] == "idle" and s.get("app") == APPS[a.kind])
+
+    s, outcome = poll_until(block, a.label, ready, a.timeout)
+    s.update(ids)
     if outcome == "timeout":
-        return finish(s, outcome, "起動して idle にならない")
+        return finish(s, outcome, "起動後に指定のエージェントの idle を確認できなかった")
     if outcome == "ok" and s["state"] == "blocked":
-        # Claude Code はフォルダの信頼の確認でも blocked を申告する。待っても進まないので返す
-        s["note"] = "起動中に blocked（フォルダの信頼の確認など）。read で画面を見る"
-        emit(s)
-        return 1
+        return finish(s, "error", "起動中に blocked。read で画面を確認してください")
+    if outcome == "ok" and a.kind == "codex" and a.effort:
+        note = set_codex_effort(block, a)
+        if note:
+            return finish(s, "error", note)
     return finish(s, outcome)
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="rex-agent")
+    ap = argparse.ArgumentParser(prog="rex-agent", description=__doc__, allow_abbrev=False)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("start")
+    p = sub.add_parser("start", help="新しいペインで起動して入力待ちを確認する", allow_abbrev=False)
     p.add_argument("label")
-    p.add_argument("--kind", required=True, choices=sorted(KIND_COMMANDS))
+    engine = p.add_mutually_exclusive_group(required=True)
+    engine.add_argument("--kind", choices=sorted(APPS))
+    engine.add_argument("--role", choices=ROLES)
+    p.add_argument("--choice", type=int, help="役割別の候補番号。先頭は 0")
     p.add_argument("--split", default="right", choices=["right", "left", "above", "below", "window"])
-    p.add_argument("--anchor")
+    scope = p.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--new-session", help="新しいセッション名")
+    scope.add_argument("--in-shell", help="入力欄が空の専用シェル block:ID")
+    p.add_argument("--shell-pid", type=int, help="--in-shell の前面シェル PID")
+    scope.add_argument("--anchor", help="分割元の block:ID。window の場合は所属セッションを使う")
+    scope.add_argument("--session", help="新しいタブを作成する session:ID（--split window）")
     p.add_argument("--cwd")
     p.add_argument("--env", action="append", default=[])
     p.add_argument("--model")
     p.add_argument("--effort")
-    p.add_argument("--timeout", type=int, default=120000)
+    p.add_argument("--timeout", type=int, default=120000, metavar="MS")
     p.set_defaults(fn=cmd_start)
 
-    p = sub.add_parser("prompt")
-    p.add_argument("label")
-    p.add_argument("text")
-    p.add_argument("--wait", action="store_true")
-    p.add_argument("--until", action="append")
-    p.add_argument("--timeout", type=int)
-    p.add_argument("--start-timeout", type=int, default=60000)
-    p.set_defaults(fn=cmd_prompt)
+    def target_parser(name, fn, help_text):
+        p = sub.add_parser(name, help=help_text, allow_abbrev=False)
+        p.set_defaults(fn=fn)
+        p.add_argument("label", metavar="TARGET", help="block:ID または --session 内のラベル")
+        p.add_argument("--session", help="ラベルを検索する session:ID、またはそのセッションの block:ID")
+        return p
 
-    p = sub.add_parser("wait")
-    p.add_argument("label")
-    p.add_argument("--until", action="append")
-    p.add_argument("--timeout", type=int)
-    p.set_defaults(fn=cmd_wait)
+    prompt = target_parser("prompt", cmd_prompt, "依頼を送る")
+    prompt.add_argument("text")
+    prompt.add_argument("--wait", action="store_true")
+    prompt.add_argument("--expect-pid", type=int, help="送信先の PID（--expect-app と併用）")
+    prompt.add_argument("--expect-app", choices=sorted(APPS.values()), help="送信先のアプリ")
+    prompt.add_argument("--expect-claude", action="store_true", help="標準入力で受け取る Claude 起動記録も照合する")
+    prompt.add_argument("--start-timeout", type=int, default=60000, metavar="MS")
+    wait = target_parser("wait", cmd_wait, "状態が変わるのを待つ")
+    for p in (prompt, wait):
+        p.add_argument("--until", action="append", choices=(*DONE_STATES, "working"))
+        p.add_argument("--timeout", type=int, metavar="MS")
+    target_parser("read", cmd_read, "画面を読む").add_argument("--lines", type=int)
+    target_parser("get", cmd_get, "状態を取得する")
+    sub.add_parser("list", help="全セッションのペインを一覧にする")
 
-    p = sub.add_parser("read")
-    p.add_argument("label")
-    p.add_argument("--lines", type=int)
-    p.set_defaults(fn=cmd_read)
-
-    p = sub.add_parser("get")
-    p.add_argument("label")
-    p.set_defaults(fn=cmd_get)
-
-    p = sub.add_parser("list")
-    p.set_defaults(fn=cmd_list)
-
+    sub.add_parser("profiles", help="役割ごとの起動候補を先頭から表示する")
     a = ap.parse_args()
-    if getattr(a, "until", None) and a.cmd == "prompt" and not a.wait:
-        ap.error("--until は --wait と一緒に使う")
+    if a.cmd == "profiles":
+        emit(profiles())
+        return 0
+    if a.cmd == "list":
+        return cmd_list()
+    if not a.label.strip():
+        ap.error("空のラベルは使えません")
+    if a.session is not None and not (is_id(a.session, "session") or (a.cmd != "start" and is_id(a.session, "block"))):
+        ap.error("--session に session:ID を指定してください（ラベルを探すときは、そのセッションの block:ID も可）")
+    if a.cmd == "start":
+        if a.role:
+            if a.model is not None or a.effort is not None:
+                ap.error("モデルの直接指定は --kind と組み合わせてください")
+            entries = profiles()[a.role]
+            index = a.choice or 0
+            if not 0 <= index < len(entries):
+                ap.error("該当する候補がありません。profiles を確認してください")
+            entry = entries[index]
+            a.kind, a.model, a.effort = entry["kind"], entry.get("model"), entry.get("effort")
+        elif a.choice is not None:
+            ap.error("--choice は --role 専用です")
+        for value in (a.model, a.effort):
+            if value is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", value):
+                ap.error("--model と --effort は英数字と . _ + - だけで指定してください")
+        if a.anchor is not None and not is_id(a.anchor, "block"):
+            ap.error("--anchor に block:ID を指定してください")
+        if a.in_shell is not None:
+            if (not is_id(a.in_shell, "block") or not a.shell_pid or a.shell_pid < 1
+                    or not a.cwd or not Path(a.cwd).is_absolute() or a.env):
+                ap.error("--in-shell には完全な block:ID、--shell-pid、絶対パスの --cwd が必要です。--env は不可")
+        elif a.shell_pid is not None:
+            ap.error("--shell-pid は --in-shell 専用です")
+        if a.new_session is not None and (not a.new_session.strip() or a.new_session.startswith("-")):
+            ap.error("セッション名が不正です")
+        if a.session and a.split != "window":
+            ap.error("分割には --anchor block:ID が必要です")
+    else:
+        if a.cmd == "prompt":
+            if a.expect_app == APPS["agy"] and any(not ch.isprintable() for ch in a.text):
+                ap.error("Antigravity には改行・制御文字を含まない1行を指定してください")
+            if not a.text.strip():
+                ap.error("空の依頼は送信できません")
+            if "\x1b" in a.text:
+                ap.error("依頼に ESC 文字は使えません（貼り付けの区切りを壊すため）")
+            if a.until and not a.wait:
+                ap.error("--until は --wait と一緒に使ってください")
+            if ((a.expect_pid is None) != (a.expect_app is None)
+                    or (a.expect_pid is not None and a.expect_pid <= 0)):
+                ap.error("--expect-pid に正の整数と --expect-app の両方を指定してください")
+            if a.expect_claude and a.expect_app != APPS["claude"]:
+                ap.error("--expect-claude には --expect-pid と --expect-app claude-code が必要です")
+        if not a.session and not is_id(a.label, "block"):
+            ap.error("block:ID またはラベルと --session を指定してください")
+        a.block = resolve(a.label, a.session)
     return a.fn(a)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError, IndexError) as error:
+        sys.exit(f"rex-agent: {error}")
