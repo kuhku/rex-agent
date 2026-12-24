@@ -444,8 +444,32 @@ def test_agy_native_start(rex):
                    "--model", "gemini-4-neon-high", "--split", "below")
     assert p.returncode == 0, p.stderr
     launch = next(c for c in calls if c[0] == "run")
-    assert launch[launch.index("--")+1:] == ["agy", "--model", "gemini-4-neon-high"]
+    assert launch[launch.index("-c")+1] == str(Path.cwd())
+    cmd = launch[launch.index("--")+1:]
+    assert cmd[:-1] == ["agy", "--model", "gemini-4-neon-high", "--settings"]
+    assert json.loads(cmd[-1]) == {"trustedWorkspaces": [str(Path.cwd())]}
     assert out(p)["app"] == "antigravity"
+
+
+@pytest.mark.parametrize("cwd", ["/", str(Path.home()), __file__])
+def test_agy_rejects_broad_or_invalid_target(rex, cwd):
+    p, calls = rex({}, "start", "qa", "--anchor", "block:base", "--kind", "agy", "--cwd", cwd)
+    assert p.returncode != 0 and not calls
+
+
+def test_agy_new_session_trusts_only_resolved_target(rex, tmp_path):
+    target = tmp_path / """作業 ' " $(echo x)"""
+    target.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    p, calls = rex({"status": [rec("idle", "T1", app="antigravity")]},
+                   "start", "qa", "--new-session", "task", "--kind", "agy", "--cwd", str(link))
+    assert p.returncode == 0, p.stderr
+    launch = calls[0]
+    assert launch[launch.index("-c")+1] == str(target.resolve())
+    cmd = launch[launch.index("--")+1:]
+    assert cmd[:-1] == ["agy", "--settings"]
+    assert json.loads(cmd[-1]) == {"trustedWorkspaces": [str(target.resolve())]}
 
 
 def test_agy_prompt_wait_and_pid_guard(rex):
@@ -474,7 +498,10 @@ def test_start_new_session_returns_ids(rex):
     assert calls[0][0] == "new"
 
 
-def test_existing_slot_stops_if_shell_changes(rex):
+def test_existing_slot_stops_if_shell_changes(rex, tmp_path, monkeypatch):
+    target = tmp_path / "作業 ' $(echo x)"
+    target.mkdir()
+    monkeypatch.chdir(target)
     shell = {"pid": 123, "name": "zsh", "cwd": str(Path.cwd())}
     args = ["start", "qa", "--kind", "agy", "--in-shell", "block:q",
             "--shell-pid", "123", "--cwd", str(Path.cwd()), "--model", "neon"]
@@ -482,7 +509,10 @@ def test_existing_slot_stops_if_shell_changes(rex):
     p, calls = rex(sc, *args)
     assert p.returncode == 0, p.stderr
     assert out(p)["block_id"] == "block:q"
-    assert [c[-1] for c in calls if c[0] == "send"] == ["agy --model neon"]
+    sent, = [c[-1] for c in calls if c[0] == "send"]
+    cmd = shlex.split(sent)
+    assert cmd[:-1] == ["agy", "--model", "neon", "--settings"]
+    assert json.loads(cmd[-1]) == {"trustedWorkspaces": [str(Path.cwd())]}
     for changed in (dict(shell,pid=124), dict(shell,cwd="/other"), dict(shell,name="vim")):
         p, calls = rex(dict(sc,processes=[shell,changed]), *args)
         assert p.returncode != 0 and not any(c[0] == "send-key" for c in calls)
@@ -546,3 +576,122 @@ def test_expect_claude_explains_its_missing_module(tmp_path):
     assert p.stderr.strip().endswith(f"--expect-claude には {script.parent / 'claude_identity.py'} が必要です")
     sent = [json.loads(l) for l in (tmp_path / "calls.jsonl").read_text().splitlines()]
     assert not [c for c in sent if c[0] in ("send", "send-key")]
+
+
+# --- 起動時のフォルダの信頼確認（画面は 2026-12-24 の実機。claude 2.1.357・codex-cli 0.180.0・agy 1.6.3） ---
+
+def claude_trust(path, yes=False, opened_from=None, kind="folder"):
+    marks = (" ", "❯") if yes else ("❯", " ")
+    opened = f" Opened from {opened_from}\n" if opened_from else ""
+    return (f"────────\n Trust this {kind}?\n\n {path}\n{opened} Files here can run code without asking. Learn more\n\n"
+            f" {marks[0]} No, exit\n {marks[1]} Yes, I trust this {kind}\n\n enter to confirm · esc to cancel\n")
+
+
+def codex_trust(path, root=None):
+    note = ("  Note: You’re in a subdirectory of a Git project. Trusting will apply to the\n  repository root:\n"
+            f"  {root}\n") if root else ""
+    return (f"  Folder access\n\n  {path}\n\n{note}  Trust this folder? Codex can read, edit, and run files here, "
+            "subject to your\n  permission settings.\n\n› 1. Trust and continue\n  2. Back to Agent Command Center\n")
+
+
+def asking(app="claude-code"):
+    r = rec("blocked", "T1", kind="permission", app=app)
+    # Codex は信頼の確認だけを親とは別の ID で申告し、親の申告はまだ無い
+    return dict(r, id="startup/trust") if app == "codex" else r
+
+
+def start_asking(rex, kind, cwd, screens, after=None, env=None):
+    app = {"claude": "claude-code"}.get(kind, kind)
+    sc = {"blocks": [], "block_id": "block:abc", "capture": screens,
+          "status": [None, asking(app), asking(app), *([rec("idle", "T2", app=app)] if after is None else after)]}
+    p, calls = rex(sc, "start", "x", "--kind", kind, "--anchor", "block:a", "--timeout", "300",
+                   *(["--cwd", str(cwd)] if cwd else []), env=env)
+    return p, [c[-1] for c in calls if c[0] == "send-key"]
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """本体のリポジトリと、その追加の worktree。"""
+    main, wt = tmp_path / "main", tmp_path / "wt"
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", str(main)]
+    subprocess.run(["git", "init", "-q", str(main)], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "i"], check=True)
+    subprocess.run([*git, "worktree", "add", "-q", "--detach", str(wt)], check=True)
+    return main, wt
+
+
+def test_start_claude_trusts_the_requested_folder(rex, tmp_path):
+    p, keys = start_asking(rex, "claude", tmp_path, [claude_trust(tmp_path), claude_trust(tmp_path, yes=True)])
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert keys == ["down", "enter"]  # 既定の選択は「No, exit」。移ったのを画面で確かめてから確定する
+    assert out(p)["state"] == "idle" and out(p)["trusted"] == str(tmp_path)
+
+
+def test_start_codex_trusts_the_requested_folder(rex, tmp_path):
+    p, keys = start_asking(rex, "codex", tmp_path, codex_trust(tmp_path))
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert keys == ["enter"]
+    assert out(p)["state"] == "idle" and out(p)["trusted"] == str(tmp_path)
+
+
+def test_start_rereads_a_trust_screen_not_drawn_yet(rex, tmp_path):
+    p, keys = start_asking(rex, "codex", tmp_path, ["", codex_trust(tmp_path)])
+    assert p.returncode == 0 and keys == ["enter"], p.stdout + p.stderr
+
+
+def test_start_trusts_worktree_through_its_main_checkout(rex, repo):
+    main, wt = repo
+    screens = [claude_trust(main, y, wt, "repository") for y in (False, True)]
+    p, keys = start_asking(rex, "claude", wt, screens)
+    assert p.returncode == 0 and keys == ["down", "enter"], p.stdout + p.stderr
+    p, keys = start_asking(rex, "codex", wt, codex_trust(wt, main))
+    assert p.returncode == 0 and keys == ["enter"], p.stdout + p.stderr
+
+
+def test_start_trust_reads_a_path_wrapped_by_a_narrow_pane(rex, tmp_path):
+    path = str(tmp_path)
+    wrapped = path[:12] + "\n  " + path[12:]
+    p, keys = start_asking(rex, "codex", tmp_path, codex_trust(wrapped))
+    assert p.returncode == 0 and keys == ["enter"], p.stdout + p.stderr
+
+
+@pytest.mark.parametrize("kind", ["claude", "codex"])
+@pytest.mark.parametrize("shown", ["/somewhere/else", "{}/child", "{}-other", "…{}"])
+def test_start_never_trusts_another_folder(rex, tmp_path, kind, shown):
+    path = shown.format(tmp_path)
+    screen = claude_trust(path, yes=True) if kind == "claude" else codex_trust(path)
+    p, keys = start_asking(rex, kind, tmp_path, screen, after=[])
+    assert p.returncode == 1 and keys == []
+    assert out(p)["state"] == "blocked" and out(p)["note"]
+
+
+def test_start_codex_never_trusts_an_unrelated_root(rex, tmp_path):
+    p, keys = start_asking(rex, "codex", tmp_path, codex_trust(tmp_path, "/Users/someone"), after=[])
+    assert p.returncode == 1 and keys == []
+
+
+@pytest.mark.parametrize("cwd", [True, False])
+def test_start_leaves_other_questions_to_the_caller(rex, tmp_path, cwd):
+    # --cwd が無いときは、画面のパスが頼まれた場所かを確かめられないので答えない
+    screen = "Allow MCP server?\n❯ Yes\n  No\n" if cwd else claude_trust(tmp_path, yes=True)
+    p, keys = start_asking(rex, "claude", tmp_path if cwd else None, screen, after=[])
+    assert p.returncode == 1 and keys == []
+
+
+def test_start_answers_trust_once_and_returns_the_next_question(rex, tmp_path):
+    p, keys = start_asking(rex, "claude", tmp_path, claude_trust(tmp_path, yes=True),
+                           after=[rec("blocked", "T2", kind="permission", app="claude-code")])
+    assert p.returncode == 1 and keys == ["enter"]
+    assert out(p)["state"] == "blocked"
+
+
+def test_codex_trust_question_is_reported_as_blocked(rex):
+    # 読み飛ばすと、起動の時間切れ（既定 120 秒）まで unknown のまま待ち続ける
+    p, _ = rex({"status": [asking("codex")]}, "get", "block:x")
+    assert out(p)["state"] == "blocked" and out(p)["kind"] == "permission"
+
+
+
+def test_start_never_trusts_the_whole_home(rex, tmp_path):
+    p, keys = start_asking(rex, "claude", tmp_path, claude_trust(tmp_path, yes=True), after=[], env={"HOME": str(tmp_path)})
+    assert p.returncode == 1 and keys == []

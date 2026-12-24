@@ -29,7 +29,7 @@ rex-agent read review-codex --session "$REX_BLOCK" --lines 40
 
 Most agent multiplexers guess an agent's state by reading the screen: if the bottom line says `esc to interrupt`, it must be working. Those rules break whenever the agent's UI changes.
 
-Rex lets a program report its own state (OSC 7501 *program status*), and both Claude Code and Codex already do. rex-agent reads that report to tell whether an agent is working or done, so it never guesses from the screen. The one place it reads the screen is to confirm that Codex accepted `--effort` (see `start` below).
+Rex lets a program report its own state (OSC 7501 *program status*), and both Claude Code and Codex already do. rex-agent reads that report to tell whether an agent is working or done, so it never guesses from the screen. It reads the screen in only two places, both during `start`: to confirm that Codex accepted `--effort`, and to answer the folder trust question (see below).
 
 <p align="center">
   <img src="assets/fig-1-guess-vs-report.en.svg" alt="Guessing from the screen vs. the agent reporting its own state" width="100%">
@@ -75,7 +75,11 @@ An agent's `done` from the previous turn stays until you send the next prompt. I
 A few more things it takes care of:
 
 - **The agent exits while you wait**: returns right away with `exited: true` instead of sitting until the timeout.
-- **The agent is blocked during startup** (for example Claude Code's "Do you trust this folder?"): `start` returns instead of answering for you.
+- **The agent asks whether to trust the folder at startup**: `start --cwd DIR` answers yes for you, because you already chose that folder. **So only pass a folder you trust.**
+  - Claude Code and Codex: it answers only when the path on screen is `DIR` or the root of its Git repository (for a worktree, the main checkout), and prints that path as `trusted`. The agent saves the answer, just as if you had pressed the key. Without `--cwd` it does not answer.
+  - Antigravity: it passes the folder in `--settings` (`trustedWorkspaces`), for that session only. Without `--cwd` it uses the current directory.
+  - It never does this for your whole home directory or `/`.
+- **The agent is blocked during startup by anything else** (for example approving an MCP server): `start` returns instead of answering for you.
 - **The agent asks for approval in plain text**: that turn ends as `done`, not `blocked`. Use `read` to see what it asked.
 - **Long or multi-line prompts**: the text is sent as a bracketed paste, so the agent takes the newlines as part of the prompt and the final Enter submits it. Typed raw, Codex can swallow the Enter of a long prompt. Antigravity gets one plain line instead.
 - **Two senders at once**: a lock file per pane (under `$CODEX_HOME/tmp/rex-delivery`, `~/.codex` by default) makes the second `prompt` fail instead of mixing two prompts.
@@ -91,7 +95,7 @@ REX_AGENT_REX="rex -S my-server" rex-agent list
 
 ## Tested with
 
-Rex 1.0.1, Claude Code 2.1.353, Codex 0.179.0. Program status is still new, so behavior may change between versions.
+Rex 1.0.1, Claude Code 2.1.357, Codex 0.180.0, Antigravity CLI 1.6.3. Program status is still new, so behavior may change between versions.
 
 ## Development
 

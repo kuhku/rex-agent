@@ -9,7 +9,7 @@ FAKE_REX_SCENARIO の JSON ファイルで振る舞いを決め、呼ばれた�
   missing  : true ならペインが見つからない（rex と同じく exit 3）
   blocks   : rex block ls --json が返すブロックのラベルの列
   sessions : {セッション名: [ラベル, ...]}。あれば rex ls --json と rex block ls -s <セッション> --json をこれで返す
-  capture  : rex capture が返す文字列
+  capture  : rex capture が返す文字列。列なら呼ばれるたびに先頭から 1 つずつ返し、最後は繰り返す
   block_id : rex run --json が返す新しいブロックの ID
 """
 import json
@@ -46,7 +46,14 @@ elif args[:2] == ["block", "ls"]:
 elif args[:2] == ["ls", "--json"]:
     print(json.dumps({"sessions": [{"session_id": f"session:{n}", "label": n} for n in sc.get("sessions", {})]}))
 elif args[0] == "capture":
-    sys.stdout.write(sc.get("capture", ""))
+    screen = sc.get("capture", "")
+    if isinstance(screen, list):
+        if len(screen) > 1:
+            sc["capture"] = screen[1:]
+            with open(scenario_path, "w") as f:
+                json.dump(sc, f)
+        screen = screen[0]
+    sys.stdout.write(screen)
 elif args[0] == "new":
     print(json.dumps({"session_id":"session:test","initial_windows":[{"window_id":"window:test","block_ids":["block:new"]}]}))
 elif args[:2] == ["block", "call"] and "process" in args:
