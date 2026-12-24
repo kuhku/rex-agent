@@ -287,14 +287,20 @@ def set_codex_effort(block, a):
         time.sleep(POLL)
 
 
-# 起動時のフォルダの信頼確認。空白を除いた画面と照合する（狭いペインではパスも折り返されるため）。
+# 起動時のフォルダの信頼確認。語の間は改行でもよい（狭いペインでは折り返される）。
 # {p} には頼まれた作業先と、その Git のルートだけが入る。文言が変わって一致しなければ答えず、blocked のまま返す。
 TRUST_SCREENS = {
-    "claude": (r"Trustthis(?:folder|repository)\?(?P<path>{p})(?:Openedfrom(?:{p}))?Fileshere",
+    "claude": (r"Trust this (?:folder|repository)\? (?P<path>{p}) (?:Opened from (?:{p}) )?Files here",
                r"^\s*❯\s*Yes, I trust this (?:folder|repository)\s*$"),
-    "codex": (r"Folderaccess(?P<path>{p})(?:Note:[^/]*repositoryroot:(?:{p}))?Trustthisfolder\?",
+    "codex": (r"Folder access (?P<path>{p}) (?:Note:[^/]* repository root: (?:{p}) )?Trust this folder\?",
               r"^\s*›\s*(?:\d+\.\s*)?Trust and continue\s*$"),
 }
+
+
+def path_pattern(path):
+    """画面のパスと一字ずつ照合する式。途中の折り返しだけを許し、空白の有無や数の違いは別のパスとして扱う。"""
+    wrap = r"[ \t]*\n\s*"
+    return f"(?:{wrap})?".join(f"(?: |{wrap})" if c == " " else re.escape(c) for c in path)
 
 
 def trust_paths(cwd):
@@ -310,30 +316,40 @@ def trust_paths(cwd):
     return list(dict.fromkeys(str(p) for p in paths if p not in broad))
 
 
-def accept_trust(block, a):
+def accept_trust(block, a, asked):
     """頼まれた作業先の信頼確認なら承認し、画面が示したパスを返す。ほかの質問には答えず None を返す。"""
-    paths = {re.sub(r"\s", "", p): p for p in trust_paths(a.cwd)}
-    if not paths:
+    patterns = {p: path_pattern(p) for p in trust_paths(a.cwd)}
+    if not patterns:
         return None
     question, yes = TRUST_SCREENS[a.kind]
-    question = question.format(p="|".join(map(re.escape, paths)))
+    question = question.replace(" ", r"\s+").replace("{p}", "|".join(patterns.values()))
+
+    def read():
+        screen = rex("capture", *at(block), "--trim")
+        return screen, re.search(question, screen)
+
+    def still_asking():
+        # 画面を読んだあとに、質問が終わったりプロセスが入れ替わったりしていないか。キーを送る直前に毎回見る。
+        now = status(block, a.label)
+        return (now["state"] == "blocked" and now.get("app") == APPS[a.kind]
+                and now.get("pid") and now["pid"] == asked.get("pid"))
+
     with pane_lock(block):
-        for key in ("down", None):
-            screen = rex("capture", *at(block), "--trim")
-            shown = re.search(question, re.sub(r"\s", "", screen))
-            if not shown and key:  # 申告が画面の描画より先に届くことがあるので、1 回だけ読み直す
-                time.sleep(POLL)
-                screen = rex("capture", *at(block), "--trim")
-                shown = re.search(question, re.sub(r"\s", "", screen))
-            if not shown:
+        screen, shown = read()
+        if not shown:  # 申告が画面の描画より先に届くことがあるので、1 回だけ読み直す
+            time.sleep(POLL)
+            screen, shown = read()
+        if shown and not re.search(yes, screen, re.MULTILINE):
+            # Claude の既定の選択は「No, exit」。移ったことを画面で確かめてから確定する
+            if not still_asking():
                 return None
-            if re.search(yes, screen, re.MULTILINE):
-                rex("send-key", *at(block), "enter")
-                return paths[shown["path"]]
-            if key:  # Claude の既定の選択は「No, exit」。移ったことを画面で確かめてから確定する
-                rex("send-key", *at(block), key)
-                time.sleep(ENTER_DELAY)
-    return None
+            rex("send-key", *at(block), "down")
+            time.sleep(ENTER_DELAY)
+            screen, shown = read()
+        if not shown or not re.search(yes, screen, re.MULTILINE) or not still_asking():
+            return None
+        rex("send-key", *at(block), "enter")
+    return next(p for p, pattern in patterns.items() if re.fullmatch(pattern, shown["path"]))
 
 
 def launch_in_shell(a, cmd):
@@ -390,7 +406,7 @@ def cmd_start(a):
 
     s, outcome = poll_until(block, a.label, ready, a.timeout)
     if outcome == "ok" and s["state"] == "blocked" and a.cwd and a.kind in TRUST_SCREENS:
-        trusted = accept_trust(block, a)
+        trusted = accept_trust(block, a, s)
         if trusted:
             # 答えた質問の申告が残っている間は待つ。次の質問（MCP の承認など）には答えず、そのまま返す。
             asked = s.get("updated_at")

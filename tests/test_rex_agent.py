@@ -600,11 +600,12 @@ def asking(app="claude-code"):
     return dict(r, id="startup/trust") if app == "codex" else r
 
 
-def start_asking(rex, kind, cwd, screens, after=None, env=None):
+def start_asking(rex, kind, cwd, screens, after=None, env=None, before=None):
     app = {"claude": "claude-code"}.get(kind, kind)
     sc = {"blocks": [], "block_id": "block:abc", "capture": screens,
-          "status": [None, asking(app), asking(app), *([rec("idle", "T2", app=app)] if after is None else after)]}
-    p, calls = rex(sc, "start", "x", "--kind", kind, "--anchor", "block:a", "--timeout", "300",
+          "status": before or [None, asking(app)],
+          "status_after_enter": [asking(app), *([rec("idle", "T2", app=app)] if after is None else after)]}
+    p, calls = rex(sc, "start", "x", "--kind", kind, "--anchor", "block:a", "--timeout", "10000",
                    *(["--cwd", str(cwd)] if cwd else []), env=env)
     return p, [c[-1] for c in calls if c[0] == "send-key"]
 
@@ -663,6 +664,36 @@ def test_start_never_trusts_another_folder(rex, tmp_path, kind, shown):
     p, keys = start_asking(rex, kind, tmp_path, screen, after=[])
     assert p.returncode == 1 and keys == []
     assert out(p)["state"] == "blocked" and out(p)["note"]
+
+
+@pytest.mark.parametrize("kind", ["claude", "codex"])
+@pytest.mark.parametrize("asked, shown", [("my repo", "myrepo"), ("myrepo", "my repo"), ("my repo", "my  repo")])
+def test_start_does_not_confuse_paths_that_differ_in_spaces(rex, tmp_path, kind, asked, shown):
+    (tmp_path / asked).mkdir()
+    screen = claude_trust(tmp_path / shown, yes=True) if kind == "claude" else codex_trust(tmp_path / shown)
+    p, keys = start_asking(rex, kind, tmp_path / asked, screen, after=[])
+    assert p.returncode == 1 and keys == []
+
+
+@pytest.mark.parametrize("wrap", ["my\n  repo", "my repo", "m\n  y repo"])
+def test_start_trusts_a_path_with_a_space(rex, tmp_path, wrap):
+    (tmp_path / "my repo").mkdir()
+    p, keys = start_asking(rex, "codex", tmp_path / "my repo", codex_trust(f"{tmp_path}/{wrap}"))
+    assert p.returncode == 0 and keys == ["enter"], p.stdout + p.stderr
+
+
+@pytest.mark.parametrize("kind, app, other", [("claude", "claude-code", "codex"), ("codex", "codex", "claude-code")])
+def test_start_trust_checks_app_and_pid_before_each_key(rex, tmp_path, kind, app, other):
+    screen = claude_trust(tmp_path, yes=True) if kind == "claude" else codex_trust(tmp_path)
+    replaced = dict(asking(app), owner={"pid": 101})
+    for before in ([asking(other)], [asking(app), replaced], [asking(app), rec("working", "T2", app=app)]):
+        p, keys = start_asking(rex, kind, tmp_path, screen, after=[], before=before)
+        assert p.returncode == 1 and keys == [], before
+    # 選択を移したあとに入れ替わった場合も、確定しない
+    if kind == "claude":
+        p, keys = start_asking(rex, kind, tmp_path, [claude_trust(tmp_path), screen], after=[],
+                               before=[asking(app), asking(app), replaced])
+        assert p.returncode == 1 and keys == ["down"]
 
 
 def test_start_codex_never_trusts_an_unrelated_root(rex, tmp_path):

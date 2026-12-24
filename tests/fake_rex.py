@@ -6,6 +6,7 @@ FAKE_REX_SCENARIO の JSON ファイルで振る舞いを決め、呼ばれた�
 シナリオのキー:
   status   : program_status が返す root レコードの列。呼ばれるたびに先頭から 1 つずつ返し、最後は繰り返す。
              null は「まだ何も申告していない」（records が空）。
+  status_after_enter : Enter を受け取ったあとの status の列（無ければ status のまま）
   missing  : true ならペインが見つからない（rex と同じく exit 3）
   blocks   : rex block ls --json が返すブロックのラベルの列
   sessions : {セッション名: [ラベル, ...]}。あれば rex ls --json と rex block ls -s <セッション> --json をこれで返す
@@ -64,7 +65,10 @@ elif args[:2] == ["block", "call"] and "process" in args:
 elif args[0] == "run":
     print(json.dumps({"block_ids": [sc.get("block_id", "block:new")], "split_ids": ["split:x"]}))
 elif args[0] in ("send", "send-key"):
-    pass
+    if args[0] == "send-key" and args[-1] == "enter" and "status_after_enter" in sc:
+        sc["status"], sc["_i"] = sc.pop("status_after_enter"), 0
+        with open(scenario_path, "w") as f:
+            json.dump(sc, f)
 else:
     print(f"fake rex: unexpected args {args}", file=sys.stderr)
     sys.exit(2)
